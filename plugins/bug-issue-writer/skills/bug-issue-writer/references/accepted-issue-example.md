@@ -4,10 +4,10 @@
 
 OpenHarmony 6.1 LTS的 `OsFutexInsertTasktoPendList()` 在按优先级插入等待者时，会调用 `OsFutexInsertFindFormBackToFront()` 从队尾向队头扫描。扫描中删除已超时节点后，循环仍通过该节点已经被置空的 `queueList.pstPrev` 前进，下一轮**访问非法节点地址并触发内核 data abort**。
 
-**期望行为：** `OsFutexInsertTasktoPendList()` 应能处理“等待已超时、节点尚未清理”的中间状态。扫描时跳过或安全清理这些节点，将新等待者插入正确的优先级位置。
-
-**实际行为：** 清理函数删除了超时节点，但循环变量 `listTail` 仍指向该节点。
-- 清理函数 `LOS_ListDelete()` 已把超时节点的前后指针置空，循环增量将 `listTail` 更新为 `NULL`，下一轮把 `NULL` 转换为 `FutexNode *` 后访问 `pendList`发生读异常。
+- **预期行为：** `OsFutexInsertTasktoPendList()` 应能处理“等待已超时、节点尚未清理”的中间状态。扫描时跳过或安全清理这些节点，将新等待者插入正确的优先级位置。
+- **实际行为：** 清理函数删除超时节点并清空其链表指针，但循环仍使用该节点的 `pstPrev` 前进，下一轮访问非法地址并触发内核 data abort。
+- **影响：** 存在尚未清理的超时等待节点时，插入新等待线程可能导致内核崩溃；既有单核 QEMU 记录在创建新等待者后出现该异常。
+- **根因：** 删除节点后只更新了 `tempNode`，没有同步更新遍历变量 `listTail`；后续仍通过被清空的链表指针寻找前驱。
 
 关键代码位于 `kernel/base/ipc/los_futex.c` 第 335～359 行：
 
