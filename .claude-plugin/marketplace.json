@@ -58,7 +58,7 @@
       "source": "./plugins/bug-issue-writer",
       "displayName": "Bug Issue Writer",
       "description": "Delegate evidence-based issue writing to subagents, review their reports, and summarize expected versus actual behavior in a bug overview.",
-      "version": "0.1.2",
+      "version": "0.1.3",
       "author": {
         "name": "Lianganran"
       },

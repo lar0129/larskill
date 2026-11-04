@@ -18,7 +18,7 @@ STATIC INT32 OsFutexInsertFindFormBackToFront(LOS_DL_LIST *queueList,
     LOS_DL_LIST *listHead = queueList;
     LOS_DL_LIST *listTail = queueList->pstPrev;
 
-    // 当前节点被删除后，循环增量仍读取其已清空的 pstPrev，使 listTail 变为 NULL。
+    // 当前节点被删除后，for 循环的更新表达式仍读取其已清空的 pstPrev，使 listTail 变为 NULL。
     for (; listHead != listTail; listTail = listTail->pstPrev) {
         // 若 listTail 为 NULL，这里会按成员偏移构造出非法节点地址。
         FutexNode *tempNode = OS_FUTEX_FROM_QUEUELIST(listTail);
@@ -48,7 +48,7 @@ STATIC INT32 OsFutexInsertFindFormBackToFront(LOS_DL_LIST *queueList,
 
 1. 清理函数遇到已超时节点时，将其从链表摘除，`LOS_ListDelete()` 随即把该节点的前后指针置空。
 2. 函数返回后，只将 `tempNode` 更新为邻接节点，`listTail` 仍指向已删除节点。
-3. 当没有提前结束扫描时，循环增量把 `listTail` 更新为 `NULL`。
+3. 当没有提前结束扫描时，`for` 循环的更新表达式把 `listTail` 更新为 `NULL`。
 4. 下一轮继续用它换算 `FutexNode *`，再读取该非法节点的 `pendList`，最终触发内核异常。
 
 ### 重现步骤
@@ -57,7 +57,7 @@ STATIC INT32 OsFutexInsertFindFormBackToFront(LOS_DL_LIST *queueList,
 
 1. 在同一个 futex 上创建 W0～W3 四个等待线程，优先级依次为 5、10、15、20，数值越小优先级越高。其中 W2 使用 250 ms 超时，其余线程使用 5 s 超时，形成一个中间节点先超时的等待队列。
 2. 主线程以优先级 2、`SCHED_FIFO` 忙等 600 ms，使 W2 超时后暂时无法运行并清理自己的 futex 节点。
-3. 随后创建优先级为 14 的新等待者 W4；它先于 W2 运行，按当前优先级排列进入后向扫描。扫描到 W2 时，清理函数删除该节点，但循环仍使用它的链表指针，从而触发上述错误。
+3. 随后创建优先级为 14 的新等待者 W4；它先于 W2 运行，插入时从队尾向队头扫描，寻找符合优先级顺序的位置。扫描到 W2 时，清理函数删除该节点，但循环仍使用它的链表指针，从而触发上述错误。
 
 完整测试代码如下：
 
