@@ -1,27 +1,9 @@
 #!/usr/bin/env python3
 """
-组会轮转脚本 — 支持双列独立轮转。
+按姓名顺序轮换 Work Report 和 News，并将组会日期推后七天。
 
-读取 feishu_schedule.md，执行一次完整轮转：
-  1. 解除上一轮特殊状态（🚫跳过0次 → 重置，😀已讲 → 恢复）
-  2. 🚫跳过N次 倒计时（N → N-1，到 0 时该同学本周报告，原讲者悬置）
-  3. 若无人归零，正常轮转 😀本周同学
-  4. 组会日期 +7 天
-
-表格结构：
-  |姓名|Work Report|News|姓名|Showcase Session|
-  左侧成员列控制 Work Report 和 News 轮转
-  右侧成员列控制 Showcase Session 轮转
-
-Usage:
-        python3 update_schedule.py
-            # 执行轮转并写入（默认左成员列=0，右成员列=3）
-
-        python3 update_schedule.py --dry-run
-            # 仅预览结果，不写入
-
-        python3 update_schedule.py --left-member-col 0 --right-member-col 3
-            # 指定从顺序表第 N 列提取左右成员名单（0-based）
+只更新这两个环节的状态标记，保留 Meetup Session 的发言顺序和其他列。
+运行 python3 update_schedule.py --dry-run 预览，去掉 --dry-run 写入缓存。
 """
 
 from __future__ import annotations
@@ -50,13 +32,7 @@ DEFAULT_SKIP_RESET = 11
 
 COL_WR = "Work Report"
 COL_NEWS = "News"
-COL_SHOWCASE = "Showcase Session"
-
-LEFT_COLUMNS = [COL_WR, COL_NEWS]
-RIGHT_COLUMNS = [COL_SHOWCASE]
-
-DEFAULT_LEFT_MEMBER_COL = 0
-DEFAULT_RIGHT_MEMBER_COL = 3
+ROTATING_COLUMNS = (COL_WR, COL_NEWS)
 
 WEEKDAY_NAMES: dict[int, str] = {
     0: "周一", 1: "周二", 2: "周三", 3: "周四",
@@ -169,164 +145,56 @@ def parse_markdown_row(line: str) -> list[str]:
     return [cell.strip() for cell in cells]
 
 
-def extract_members_from_table(
-    lines: list[str], table_start: int, member_col_idx: int, group_name: str
-) -> list[str]:
-    """从顺序表的指定列读取成员顺序（按出现顺序）。"""
-    if member_col_idx < 0:
-        raise ValueError(f"{group_name} 列索引必须 >= 0，当前为 {member_col_idx}")
+def load_schedule(path: Path, member_col: int | None):
+    """按表头定位轮换列，保留每位成员的原始行号以便只更新状态单元格。"""
+    lines = path.read_text(encoding="utf-8").split("\n")
+    for start, line in enumerate(lines):
+        header = parse_markdown_row(line)
+        if "姓名" in header and all(col in header for col in ROTATING_COLUMNS):
+            break
+    else:
+        raise ValueError("找不到包含姓名、Work Report 和 News 的顺序表")
+
+    if member_col is None:
+        member_col = header.index("姓名")
+    columns = [header.index(col) for col in ROTATING_COLUMNS]
+    if member_col in columns or not 0 <= member_col < len(header):
+        raise ValueError(f"无效的成员列索引: {member_col}")
 
     members: list[str] = []
-    seen: set[str] = set()
-
-    for i in range(table_start + 2, len(lines)):
-        stripped = lines[i].strip()
-        if not stripped or not stripped.startswith("|"):
-            break
-
+    rows: list[int] = []
+    table: dict[int, list[str]] = {}
+    for i in range(start + 2, len(lines)):
         cells = parse_markdown_row(lines[i])
-        if member_col_idx >= len(cells):
-            continue
-
-        name = cells[member_col_idx].strip()
+        if not cells:
+            break
+        if len(cells) <= max(member_col, *columns):
+            raise ValueError(f"顺序表第 {i + 1} 行缺少成员或轮换列")
+        name = cells[member_col]
         if not name:
             continue
-
-        if name in seen:
-            raise ValueError(f"{group_name} 成员列存在重复姓名: {name}")
-        seen.add(name)
+        if name in members:
+            raise ValueError(f"成员列存在重复姓名: {name}")
+        table[len(members)] = [cells[col] for col in columns]
         members.append(name)
+        rows.append(i)
 
     if not members:
-        raise ValueError(
-            f"未在 {group_name} 成员列（第{member_col_idx}列）读取到任何姓名"
-        )
-    return members
+        raise ValueError("顺序表成员列中没有姓名")
+    return lines, table, members, rows, columns
 
 
-def load_member_lists(
-    lines: list[str],
-    table_start: int,
-    left_member_col: int,
-    right_member_col: int,
-) -> tuple[list[str], list[str]]:
-    """从顺序表列中加载左右成员顺序。"""
-    left_members = extract_members_from_table(
-        lines, table_start, left_member_col, "左侧"
-    )
-    right_members = extract_members_from_table(
-        lines, table_start, right_member_col, "右侧"
-    )
-    return left_members, right_members
-
-
-# ---------------------------------------------------------------------------
-# Table I/O
-# ---------------------------------------------------------------------------
-
-def load_schedule(path: Path, left_member_col: int, right_member_col: int):
-    """
-    解析新表格格式:
-      |姓名|Work Report|News|姓名|Showcase Session|
-
-    返回: lines, left_table, right_table, table_start, table_end,
-          left_members, right_members
-      - left_table:  {left_member_idx: [WR_val, News_val]}
-      - right_table: {right_member_idx: [Showcase_val]}
-    """
-    lines = path.read_text(encoding="utf-8").split("\n")
-
-    table_start: int | None = None
-    for i, line in enumerate(lines):
-        if "|姓名|" in line:
-            table_start = i
-            break
-    if table_start is None:
-        raise ValueError("找不到顺序表（缺少 |姓名| 表头行）")
-
-    left_members, right_members = load_member_lists(
-        lines, table_start, left_member_col, right_member_col
-    )
-    left_index = {name: idx for idx, name in enumerate(left_members)}
-    right_index = {name: idx for idx, name in enumerate(right_members)}
-    num_left = len(left_members)
-    num_right = len(right_members)
-
-    left_table: dict[int, list[str]] = {}
-    right_table: dict[int, list[str]] = {}
-    table_end = table_start + 2
-
-    for i in range(table_start + 2, len(lines)):
-        stripped = lines[i].strip()
-        if not stripped or not stripped.startswith("|"):
-            table_end = i
-            break
-        table_end = i + 1
-
-        cells = parse_markdown_row(lines[i])
-
-        if len(cells) < 5:
-            continue
-
-        left_name = cells[0].strip()
-        wr_val = cells[1].strip()
-        news_val = cells[2].strip()
-        right_name = cells[3].strip()
-        showcase_val = cells[4].strip()
-
-        if left_name in left_index:
-            idx = left_index[left_name]
-            left_table[idx] = [wr_val, news_val]
-
-        if right_name in right_index:
-            idx = right_index[right_name]
-            right_table[idx] = [showcase_val]
-
-    # 确保所有成员都有条目
-    for i in range(num_left):
-        if i not in left_table:
-            left_table[i] = ["", ""]
-    for i in range(num_right):
-        if i not in right_table:
-            right_table[i] = [""]
-
-    return (
-        lines,
-        left_table,
-        right_table,
-        table_start,
-        table_end,
-        left_members,
-        right_members,
-    )
-
-
-def rebuild_table_lines(
-    left_table: dict[int, list[str]],
-    right_table: dict[int, list[str]],
-    left_members: list[str],
-    right_members: list[str],
-) -> list[str]:
-    """根据 left_table / right_table 重建 Markdown 表格行。"""
-    out = [
-        "|姓名|Work Report|News|姓名|Showcase Session|",
-        "|---|---|---|---|---|",
-    ]
-    num_left = len(left_members)
-    num_right = len(right_members)
-    num_rows = max(num_left, num_right)
-    for i in range(num_rows):
-        left_name = left_members[i] if i < num_left else ""
-        left_vals = left_table.get(i, ["", ""])
-        wr = left_vals[0]
-        news = left_vals[1] if len(left_vals) > 1 else ""
-
-        right_name = right_members[i] if i < num_right else ""
-        right_vals = right_table.get(i, [""])
-        showcase = right_vals[0]
-
-        out.append(f"|{left_name}|{wr}|{news}|{right_name}|{showcase}|")
-    return out
+def update_table_lines(
+    lines: list[str], table: dict[int, list[str]], rows: list[int], columns: list[int]
+) -> None:
+    """原位更新轮换列，其他列和没有对应轮换成员的行保持原样。"""
+    for idx, row in enumerate(rows):
+        cells = lines[row].split("|")
+        for col, value in zip(columns, table[idx]):
+            # 每行以 | 开头，split 后的第一个元素是行首空白。
+            if cells[col + 1].strip() != value:
+                cells[col + 1] = value
+        lines[row] = "|".join(cells)
 
 
 # ---------------------------------------------------------------------------
@@ -424,7 +292,7 @@ def rotate_column(
             f"{members_list[current_indices[0]] if current_indices else '?'} 悬置至下周"
         )
     else:
-        _normal_rotate(table, num_members, col_idx, col_name, members_list)
+        _normal_rotate(table, num_members, col_idx, col_name)
 
 
 def _normal_rotate(
@@ -432,7 +300,6 @@ def _normal_rotate(
     num_members: int,
     col_idx: int,
     col_name: str,
-    members_list: list[str],
 ) -> None:
     """正常轮转。"""
     current_indices = find_indices_by_type(table, num_members, col_idx, "current")
@@ -458,33 +325,6 @@ def _normal_rotate(
             new_positions.append(ptr)
         for p in new_positions:
             table[p][col_idx] = MARKER_CURRENT
-    elif col_name == COL_SHOWCASE:
-        # Showcase Session: N 人，每人向下 1 步找到空位
-        for pos in current_indices:
-            table[pos][col_idx] = ""
-        new_positions = []
-        for start in current_indices:
-            ptr = find_next_valid(table, num_members, start, col_idx)
-            new_positions.append(ptr)
-        for p in new_positions:
-            table[p][col_idx] = MARKER_CURRENT
-
-
-def rotate(
-    left_table: dict[int, list[str]],
-    right_table: dict[int, list[str]],
-    left_members: list[str],
-    right_members: list[str],
-) -> None:
-    """执行完整轮转：左侧列 + 右侧列各自独立处理。"""
-    num_left = len(left_members)
-    num_right = len(right_members)
-
-    for col_idx, col_name in enumerate(LEFT_COLUMNS):
-        rotate_column(left_table, num_left, col_idx, col_name, left_members)
-
-    for col_idx, col_name in enumerate(RIGHT_COLUMNS):
-        rotate_column(right_table, num_right, col_idx, col_name, right_members)
 
 
 # ---------------------------------------------------------------------------
@@ -501,7 +341,7 @@ def advance_time_line(line: str) -> str:
     new_weekday = WEEKDAY_NAMES[new_date.weekday()]
 
     line = line.replace(m.group(1), new_date.strftime("%Y-%m-%d"))
-    line = re.sub(r"\[.*?\]", f"[{new_weekday} ]", line, count=1)
+    line = re.sub(r"\[.*?\]", f"[{new_weekday}]", line, count=1)
     return line
 
 
@@ -509,54 +349,26 @@ def advance_time_line(line: str) -> str:
 # Summary output
 # ---------------------------------------------------------------------------
 
-def print_rotation_summary(
-    left_table: dict[int, list[str]],
-    right_table: dict[int, list[str]],
-    left_members: list[str],
-    right_members: list[str],
-) -> None:
-    """打印轮转后各环节讲者摘要。"""
+def print_rotation_summary(table: dict[int, list[str]], members: list[str]) -> None:
+    """打印下周轮换讲者和 Meetup 团队安排。"""
     print("✅ 轮转完成，下周安排：")
-    num_left = len(left_members)
-    num_right = len(right_members)
-
-    for col_idx, col_name in enumerate(LEFT_COLUMNS):
+    for col_idx, col_name in enumerate(ROTATING_COLUMNS):
         presenters: list[str] = []
         deferred: list[str] = []
-        for idx in range(num_left):
-            vals = left_table.get(idx, ["", ""])
-            if col_idx < len(vals):
-                ct, _ = parse_cell(vals[col_idx])
-                name = left_members[idx]
-                if ct == "current":
-                    presenters.append(name)
-                elif ct == "skip_zero":
-                    presenters.append(f"{name}(跳过归零)")
-                elif ct == "deferred":
-                    deferred.append(name)
+        for idx, name in enumerate(members):
+            ct, _ = parse_cell(table[idx][col_idx])
+            if ct == "current":
+                presenters.append(name)
+            elif ct == "skip_zero":
+                presenters.append(f"{name}(跳过归零)")
+            elif ct == "deferred":
+                deferred.append(name)
         line = f"   {col_name}: {', '.join(presenters)}"
         if deferred:
             line += f"  [悬置: {', '.join(deferred)}]"
         print(line)
 
-    for col_idx, col_name in enumerate(RIGHT_COLUMNS):
-        presenters = []
-        deferred = []
-        for idx in range(num_right):
-            vals = right_table.get(idx, [""])
-            if col_idx < len(vals):
-                ct, _ = parse_cell(vals[col_idx])
-                name = right_members[idx]
-                if ct == "current":
-                    presenters.append(name)
-                elif ct == "skip_zero":
-                    presenters.append(f"{name}(跳过归零)")
-                elif ct == "deferred":
-                    deferred.append(name)
-        line = f"   {col_name}: {', '.join(presenters)}"
-        if deferred:
-            line += f"  [悬置: {', '.join(deferred)}]"
-        print(line)
+    print("   Meetup Session：先合生鸿，再 FM Agent。各团队成员依次汇报本周进展，每人几分钟。")
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -568,22 +380,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="要轮转的 feishu_schedule.md 路径；默认与 feishu_sync.py 使用同一缓存路径",
     )
     parser.add_argument(
-        "--left-member-col",
+        "--member-col", "--left-member-col",
         type=int,
-        default=DEFAULT_LEFT_MEMBER_COL,
-        help="左侧成员名单所在列索引（从 0 开始）",
+        help="成员名单所在列索引（从 0 开始，默认使用首个姓名列）",
     )
-    parser.add_argument(
-        "--right-member-col",
-        type=int,
-        default=DEFAULT_RIGHT_MEMBER_COL,
-        help="右侧成员名单所在列索引（从 0 开始）",
-    )
-
-    args = parser.parse_args(argv)
-    if args.left_member_col < 0 or args.right_member_col < 0:
-        parser.error("成员列索引必须 >= 0")
-    return args
+    # 兼容旧命令；不再读取或轮换右侧成员列。
+    parser.add_argument("--right-member-col", type=int, help=argparse.SUPPRESS)
+    return parser.parse_args(argv)
 
 
 # ---------------------------------------------------------------------------
@@ -595,35 +398,17 @@ def main() -> None:
     dry_run = args.dry_run
     schedule_file = resolve_schedule_file(args.schedule_file)
 
-    (
-        lines,
-        left_table,
-        right_table,
-        table_start,
-        table_end,
-        left_members,
-        right_members,
-    ) = load_schedule(
-        schedule_file,
-        args.left_member_col,
-        args.right_member_col,
-    )
+    lines, table, members, rows, columns = load_schedule(schedule_file, args.member_col)
 
     print("🔄 执行轮转…")
-    rotate(left_table, right_table, left_members, right_members)
+    for col_idx, col_name in enumerate(ROTATING_COLUMNS):
+        rotate_column(table, len(members), col_idx, col_name, members)
+    update_table_lines(lines, table, rows, columns)
 
     for i, line in enumerate(lines):
         if "⌛️暂定本周组会时间" in line:
             lines[i] = advance_time_line(line)
             break
-
-    new_table = rebuild_table_lines(
-        left_table,
-        right_table,
-        left_members,
-        right_members,
-    )
-    lines = lines[:table_start] + new_table + lines[table_end:]
 
     content = "\n".join(lines)
 
@@ -635,7 +420,7 @@ def main() -> None:
         print(f"文件已更新: {schedule_file}")
 
     print()
-    print_rotation_summary(left_table, right_table, left_members, right_members)
+    print_rotation_summary(table, members)
 
 
 if __name__ == "__main__":

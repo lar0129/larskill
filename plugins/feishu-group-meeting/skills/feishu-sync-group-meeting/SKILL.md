@@ -1,6 +1,6 @@
 ---
 name: feishu-sync-group-meeting
-description: Manage a Feishu/Lark group meeting schedule by pulling a docx/wiki document to Markdown, querying current presenters, rotating weekly speakers, rescheduling meeting time, and pushing updates back to Feishu. Use for group meeting speaker queries, schedule updates, Feishu sync, meeting reminders, or weekly rotation tasks.
+description: Manage Feishu/Lark group meetings. Sync a Docx/Wiki schedule, check and rotate Work Report and News presenters, reschedule meetings, and draft or send group reminders including Meetup Session team updates.
 ---
 
 # Feishu Group Meeting
@@ -42,7 +42,7 @@ jq -r '.target_chat_id' "$CONFIG_PATH"
 jq -r '.schedule_doc_url' "$CONFIG_PATH"
 ```
 
-If `requests` is missing, run this from the skill directory:
+If `requests` is missing, use the existing virtual environment at `~/.cache/feishu-sync-group-meeting/venv` if available. Otherwise, run this from the skill directory in a virtual environment:
 
 ```bash
 python3 -m pip install -r requirements.txt
@@ -81,11 +81,9 @@ Default cache path: `~/.cache/feishu-sync-group-meeting/feishu_schedule.md`.
 
 ## Schedule Rules
 
-The schedule table has two independent member orders in one Markdown table:
-
-- Left member column: controls `Work Report` and `News`.
-- Right member column: controls `Showcase Session`.
-- The member lists may contain the same people in different orders; rotate each side independently.
+- `Work Report` and `News` rotate independently using the first `姓名` column of the schedule table. Only these two sessions use status markers and swaps.
+- `Meetup Session` has two topics in order, **合生鸿** followed by **FM Agent**. Within each team, everyone takes a few minutes in turn to report their progress this week. Follow the team's listed order when available. Do not select a weekly presenter or invent a roster.
+- Ignore any retired Showcase column, markers, and swaps when answering queries or composing reminders. Leave them untouched during rotation.
 
 Strict status markers:
 
@@ -97,7 +95,7 @@ Strict status markers:
 | `🚫跳过0次(😀本周同学)` | Skip countdown reached zero; this person presents this week |
 | `😀已讲` | Deferred current marker; restored by the next rotation |
 
-If a target column contains multiple `😀本周同学` markers:
+If a Work Report or News column contains multiple `😀本周同学` markers:
 
 - For direct "who presents" queries: report all marked presenters and say the schedule is ambiguous.
 - For reminders: list all marked presenters for that session.
@@ -119,21 +117,18 @@ A同学[ ] 和 B同学[✅] 交换
 
 ## Query Current Presenter
 
-Trigger: the user asks who presents this week for Work Report, News, or Showcase Session.
+When asked who presents this week, pull the latest schedule and read the cache. For Meetup Session, give the two teams in order and explain that each member reports for a few minutes. Include this in full-agenda answers even if the table has no Meetup column.
 
-Steps:
+For Work Report and News, handle each requested column separately.
 
-1. Pull first.
-2. Read the local cache.
-3. Determine side: Work Report/News use the left member column; Showcase Session uses the right member column.
-4. Special state has priority: if the target column contains both `🚫跳过0次(😀本周同学)` and `😀已讲`, the `🚫跳过0次(😀本周同学)` person presents this week.
-5. Otherwise find every `😀本周同学` marker. If there are no markers, report that the target column has no current presenter and stop. If there are multiple markers, report all marked presenters and say the schedule is ambiguous; do not pick one. If there is exactly one marker, treat that person as the official presenter.
-6. Check only swap rows that mention the official presenter. If none mention them, stop: the official presenter is final.
-7. If a swap row mentions them, infer final presenter:
+1. If the column contains both `🚫跳过0次(😀本周同学)` and `😀已讲`, the `🚫跳过0次(😀本周同学)` person presents this week.
+2. Otherwise find every `😀本周同学` marker. If there are none, report that this column has no current presenter. For multiple markers, follow the rules above. For exactly one, treat that person as the official presenter.
+3. Check only swap rows for this session that mention the official presenter. If there are none, the official presenter is final.
+4. If a swap row mentions them, infer the final presenter:
    - Both `[ ]`: the swap counterpart presents.
    - Official presenter `[✅]`, counterpart `[ ]`: counterpart presents as repayment.
    - Official presenter `[ ]`, counterpart `[✅]`: official presenter presents as repayment.
-8. Explain the reason when a special state or swap changes the final presenter. If the swap state is ambiguous, ask who the final presenter should be.
+5. Explain the reason when a special state or swap changes the final presenter. If the swap state is ambiguous, ask who the final presenter should be.
 
 ## Rotate After Meeting
 
@@ -147,7 +142,7 @@ python3 scripts/update_schedule.py
 python3 scripts/feishu_sync.py push
 ```
 
-The rotation script handles independent left/right rotations, skip countdowns, `😀已讲`, `🚫跳过0次(😀本周同学)`, and meeting date +7 days.
+The script rotates only Work Report and News, handles skip countdowns, `😀已讲` and `🚫跳过0次(😀本周同学)`, and advances the meeting date by seven days. Keep the Meetup teams and speaking order unchanged.
 
 ## Reschedule Meeting
 
@@ -167,7 +162,7 @@ Do not run the rotation script for a pure reschedule.
 
 ## Reminders
 
-Trigger: the user asks to send a group meeting reminder.
+Use this format for group meeting reminders and announcements (群公告). For a draft or preview, return the text without sending.
 
 Do not ask for confirmation before sending a requested reminder. Pull the latest schedule, identify the current meeting time and presenters, compose the reminder, and send it directly to the configured chat. If required chat configuration is missing, state the missing field and draft the exact message instead.
 
@@ -196,10 +191,9 @@ If the user says this is a test, send to `test_chat_id`; otherwise send to `targ
 Reminder content should include:
 
 - Next tentative meeting time.
-- Current presenters for Work Report, News, and Showcase Session.
+- Current Work Report and News presenters, including any relevant swaps.
+- One Meetup Session line asking the members of 合生鸿 and FM Agent to prepare this week's progress updates. Use only team names for Meetup, with no individual names, @mentions, or demo requests.
 - Schedule document URL.
-- Swap details when relevant.
-- For pre-meeting reminders, explicitly remind Showcase Session presenters to prepare their demo/content.
 - Emoji labels matching the example format: `📢`, `⌛️`, `👤`, `📰`, `🎯`, and `📋`.
 
 Example reminder:
@@ -209,7 +203,6 @@ Example reminder:
 ⌛️ 时间：2026-05-15（周五）11:00–13:00
 👤 Work Report：黄天宇
 📰 News：黄炜、魏靖霖
-🎯 Showcase Session：蒋哲
-请负责 Showcase Session 的同学（蒋哲）提前准备好展示内容～
+🎯 Meetup Session：请「合生鸿」和「FM Agent」两个团队的成员准备汇报本周进展。
 📋 组会安排目录：<可访问的链接>
 ```
